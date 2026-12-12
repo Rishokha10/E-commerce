@@ -16,6 +16,15 @@ The script loads these settings from `.env` automatically:
 - `table_name1`, `table_name2`: destination table names
 - `DATABASE_URL`: PostgreSQL connection string
 
+Copy `.env.example` to `.env` and set your CSV paths and database connection.
+The scheduler also reads these optional settings from `.env`:
+
+- `UPLOAD_TABLE1_TIME`, `UPLOAD_TABLE2_TIME`: local daily trigger times in
+  `HH:MM` 24-hour format (default `08:40` and `08:45`)
+- `UPLOAD_TABLE1_ENABLED`, `UPLOAD_TABLE2_ENABLED`: independent `ON`/`OFF`
+  switches (default `ON`; `true`/`false`, `yes`/`no`, and `1`/`0` are also
+  accepted)
+
 Replace the example connection URL with one pointing to an existing PostgreSQL
 database. Environment variables already set in your shell take precedence.
 
@@ -28,6 +37,17 @@ python main.py
 The loader reads each CSV incrementally and inserts batches of 5,000 rows, with
 up to five batches running concurrently. Change the batch size with
 `--batch-size`, for example `python main.py --batch-size 10000`.
+
+To run the daily scheduler, keep this process running:
+
+```powershell
+python main.py --schedule
+```
+
+Each table has its own schedule worker and upload. A disabled table is logged
+as skipped at its configured time and does not prevent the other table from
+uploading. The scheduler uses the computer's local time and runs each table at
+most once per day.
 
 Batches are first loaded into temporary-in-purpose staging tables. Only after
 all batches succeed does the script clear and refill the destination tables in

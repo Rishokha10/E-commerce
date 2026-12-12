@@ -7,8 +7,10 @@ import csv
 import os
 import sys
 import threading
+import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from datetime import datetime, time as datetime_time
 from pathlib import Path
 
 import psycopg
@@ -18,6 +20,7 @@ from dotenv import load_dotenv
 MAX_IDENTIFIER_BYTES = 63
 BATCH_SIZE = 5_000
 PARALLEL_BATCHES = 5
+SCHEDULE_POLL_SECONDS = 1
 _worker_state = threading.local()
 
 
@@ -230,6 +233,11 @@ def parse_args() -> argparse.Namespace:
         description="Load the configured CSV files into PostgreSQL."
     )
     parser.add_argument(
+        "--schedule",
+        action="store_true",
+        help="run the independent daily table upload schedules from .env",
+    )
+    parser.add_argument(
         "--batch-size",
         type=int,
         default=BATCH_SIZE,
@@ -238,12 +246,25 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def load_data(batch_size: int = BATCH_SIZE) -> dict[str, int]:
-    env_path = Path(__file__).with_name(".env")
-    load_dotenv(env_path)
-    if batch_size < 1:
-        raise ValueError("--batch-size must be at least 1")
+def configured_schedule_time(setting: str, default: str) -> datetime_time:
+    value = os.environ.get(setting, default).strip()
+    try:
+        return datetime.strptime(value, "%H:%M").time()
+    except ValueError as exc:
+        raise ValueError(f"{setting} must be a time in HH:MM format") from exc
 
+
+def configured_switch(setting: str) -> bool:
+    value = os.environ.get(setting, "ON").strip().lower()
+    if value in {"on", "true", "1", "yes"}:
+        return True
+    if value in {"off", "false", "0", "no"}:
+        return False
+    raise ValueError(f"{setting} must be ON or OFF")
+
+
+def configured_tables() -> tuple[list[Path], list[str], str]:
+    env_path = Path(__file__).with_name(".env")
     csv_files = [
         configured_csv_path("sales_records1", env_path.parent),
         configured_csv_path("sales_records2", env_path.parent),
@@ -253,6 +274,25 @@ def load_data(batch_size: int = BATCH_SIZE) -> dict[str, int]:
         required_setting("table_name2", "tables_name2"),
     ]
     dsn = required_setting("DATABASE_URL")
+    return csv_files, tables, dsn
+
+
+def load_data(
+    batch_size: int = BATCH_SIZE,
+    table_indices: tuple[int, ...] = (0, 1),
+) -> dict[str, int]:
+    env_path = Path(__file__).with_name(".env")
+    load_dotenv(env_path)
+    if batch_size < 1:
+        raise ValueError("--batch-size must be at least 1")
+    if not table_indices or any(index not in (0, 1) for index in table_indices):
+        raise ValueError("table_indices must contain 0, 1, or both")
+    if len(set(table_indices)) != len(table_indices):
+        raise ValueError("table_indices cannot contain duplicates")
+
+    all_csv_files, all_tables, dsn = configured_tables()
+    csv_files = [all_csv_files[index] for index in table_indices]
+    tables = [all_tables[index] for index in table_indices]
 
     for path in csv_files:
         if not path.is_file():
@@ -316,8 +356,100 @@ def load_data(batch_size: int = BATCH_SIZE) -> dict[str, int]:
     return dict(zip(tables, row_counts, strict=True))
 
 
+def run_scheduled_upload(
+    table_number: int,
+    enabled: bool,
+    batch_size: int,
+) -> None:
+    if not enabled:
+        print(f"Skipped Table {table_number} upload: its schedule is OFF.", flush=True)
+        return
+
+    print(f"Starting scheduled upload for Table {table_number}.", flush=True)
+    try:
+        row_counts = load_data(batch_size, table_indices=(table_number - 1,))
+    except (OSError, csv.Error, ValueError, RuntimeError, psycopg.Error) as exc:
+        print(
+            f"Table {table_number} upload failed: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
+
+    for table, count in row_counts.items():
+        print(
+            f"Uploaded {count} rows to Table {table_number} ({table!r}).",
+            flush=True,
+        )
+
+
+def run_table_schedule(
+    table_number: int,
+    schedule_time: datetime_time,
+    enabled: bool,
+    batch_size: int,
+) -> None:
+    last_run_date = None
+    while True:
+        now = datetime.now()
+        if now.date() != last_run_date and now.time() >= schedule_time:
+            last_run_date = now.date()
+            run_scheduled_upload(table_number, enabled, batch_size)
+        time.sleep(SCHEDULE_POLL_SECONDS)
+
+
+def run_scheduler(batch_size: int) -> None:
+    env_path = Path(__file__).with_name(".env")
+    load_dotenv(env_path)
+    if batch_size < 1:
+        raise ValueError("--batch-size must be at least 1")
+
+    schedules = (
+        (
+            1,
+            configured_schedule_time("UPLOAD_TABLE1_TIME", "08:40"),
+            configured_switch("UPLOAD_TABLE1_ENABLED"),
+        ),
+        (
+            2,
+            configured_schedule_time("UPLOAD_TABLE2_TIME", "08:45"),
+            configured_switch("UPLOAD_TABLE2_ENABLED"),
+        ),
+    )
+    threads = []
+    for table_number, schedule_time, enabled in schedules:
+        state = "enabled" if enabled else "disabled"
+        print(
+            f"Table {table_number} is {state}; scheduled daily at "
+            f"{schedule_time.strftime('%H:%M')} local time.",
+            flush=True,
+        )
+        thread = threading.Thread(
+            target=run_table_schedule,
+            args=(table_number, schedule_time, enabled, batch_size),
+            name=f"table-{table_number}-schedule",
+            daemon=True,
+        )
+        thread.start()
+        threads.append(thread)
+
+    try:
+        while any(thread.is_alive() for thread in threads):
+            time.sleep(60)
+    except KeyboardInterrupt:
+        print("Scheduler stopped.", flush=True)
+
+
 def main() -> int:
     args = parse_args()
+    if args.schedule:
+        try:
+            run_scheduler(args.batch_size)
+        except (OSError, ValueError) as exc:
+            print(f"Error starting scheduler: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
     try:
         row_counts = load_data(args.batch_size)
     except (OSError, csv.Error, ValueError, RuntimeError, psycopg.Error) as exc:
